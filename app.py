@@ -62,8 +62,50 @@ def init():
             c.commit()
     c.close()
 
+def _kana_variants(s):
+    """Hiragana/katakana spellings of the same reading."""
+    hira = "".join(chr(ord(ch) - 0x60) if "ァ" <= ch <= "ヶ" else ch for ch in s)
+    kata = "".join(chr(ord(ch) + 0x60) if "ぁ" <= ch <= "ゖ" else ch for ch in s)
+    return {s, hira, kata}
+
+def sentence_display(word, reading, sentence):
+    """Example sentence with the target in its full (kanji) form.
+
+    Some source examples write the target word in kana, which gives away
+    the reading the learner is supposed to recall. Replace the kana form
+    (including conjugated stems, e.g. おどろいた for 驚く/おどろく) with
+    the full form. Display-only: the stored sentence is untouched.
+    """
+    s = sentence or ""
+    if not s or not word or not reading or word == reading or word in s:
+        return s
+    # Kanji stem already present (conjugated full form, e.g. 入って for
+    # 入る): the kana reading elsewhere is another word (auxiliary いる).
+    i = 0
+    while i < min(len(word), len(reading)) and word[-1 - i] == reading[-1 - i]:
+        i += 1
+    if i and word[:-i] and word[:-i] in s:
+        return s
+    for form in _kana_variants(reading):
+        if form in s:
+            return s.replace(form, word)
+    # Conjugated form: word and reading share a kana suffix (okurigana);
+    # swap the reading stem for the kanji stem, keeping the conjugation.
+    i = 0
+    while i < min(len(word), len(reading)) and word[-1 - i] == reading[-1 - i]:
+        i += 1
+    if i:
+        stem_word, stem_reading = word[:-i], reading[:-i]
+        if len(stem_reading) >= 2 and stem_word not in s:
+            for form in _kana_variants(stem_reading):
+                if form in s:
+                    return s.replace(form, stem_word)
+    return s
+
 def card_dict(r):
-    d = dict(r); d["stage_name"] = STAGES[d["stage"]][0]; return d
+    d = dict(r); d["stage_name"] = STAGES[d["stage"]][0]
+    d["sentence_display"] = sentence_display(d.get("word", ""), d.get("reading", ""), d.get("sentence", ""))
+    return d
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -98,16 +140,28 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
             if u.path == "/api/decks":
                 rows = c.execute("""SELECT d.*, COUNT(cards.id) total,
-                  SUM(CASE WHEN cards.burned=0 AND cards.stage>0 AND cards.due_at<=? THEN 1 ELSE 0 END) due,
-                  SUM(CASE WHEN cards.stage=0 AND cards.burned=0 THEN 1 ELSE 0 END) new_count,
-                  SUM(cards.burned) burned_count
-                  FROM decks d LEFT JOIN cards ON cards.deck_id=d.id GROUP BY d.id ORDER BY d.id""",(now,)).fetchall()
-                return self.send_json([dict(r) for r in rows])
+                  COALESCE(SUM(CASE WHEN cards.burned=0 AND cards.stage>0 AND cards.due_at<=? THEN 1 ELSE 0 END),0) due,
+                  COALESCE(SUM(CASE WHEN cards.stage=0 AND cards.burned=0 THEN 1 ELSE 0 END),0) new_count,
+                  COALESCE(SUM(cards.burned),0) burned_count,
+                  MIN(CASE WHEN cards.burned=0 AND cards.stage>0 AND cards.due_at>? THEN cards.due_at END) next_due_at
+                  FROM decks d LEFT JOIN cards ON cards.deck_id=d.id GROUP BY d.id ORDER BY d.id""",(now,now)).fetchall()
+                decks = []
+                for r in rows:
+                    d = dict(r)
+                    # Cards a review session can serve right now: due reviews
+                    # plus unseen new cards. "due" alone reads as broken
+                    # (0) while new cards are still reviewable.
+                    d["available_count"] = d["due"] + d["new_count"]
+                    decks.append(d)
+                return self.send_json(decks)
             if u.path == "/api/stats":
                 rows = c.execute("SELECT stage, COUNT(*) n FROM cards GROUP BY stage").fetchall()
+                due = c.execute("SELECT COUNT(*) FROM cards WHERE burned=0 AND stage>0 AND due_at<=?",(now,)).fetchone()[0]
+                new = c.execute("SELECT COUNT(*) FROM cards WHERE burned=0 AND stage=0").fetchone()[0]
                 return self.send_json({"stages":{STAGES[r[0]][0]:r[1] for r in rows},
                     "total": c.execute("SELECT COUNT(*) FROM cards").fetchone()[0],
-                    "due": c.execute("SELECT COUNT(*) FROM cards WHERE burned=0 AND stage>0 AND due_at<=?",(now,)).fetchone()[0]})
+                    "due": due, "new": new, "available": due + new,
+                    "next_due_at": c.execute("SELECT MIN(due_at) FROM cards WHERE burned=0 AND stage>0 AND due_at>?",(now,)).fetchone()[0]})
             if u.path == "/api/review":
                 deck = q.get("deck",[""])[0]; limit = int(q.get("limit",["50"])[0])
                 new_limit = int(q.get("new",["10"])[0])

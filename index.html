@@ -28,6 +28,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 <h1>📚 Vocab SRS</h1>
 <div id="home">
  <label><input type="checkbox" id="furi" checked> Furigana on reveal</label>
+ <p id="summary" class="muted"></p>
  <div id="decks"></div>
 </div>
 <div id="review" class="hidden">
@@ -53,11 +54,22 @@ let queue=[],idx=0,currentDeck='',listDeck='';
 const stages=['New','Apprentice 1','Apprentice 2','Apprentice 3','Apprentice 4','Guru 1','Guru 2','Master','Enlightened','Burned'];
 stages.forEach((s,i)=>{let o=document.createElement('option');o.value=i;o.textContent=s;stageFilter.appendChild(o)});
 async function j(u,o){let r=await fetch(u,o);return r.json()}
+function nextDueText(ts){
+ if(!ts)return'';
+ let mins=Math.round((ts*1000-Date.now())/60000);
+ if(mins<=0)return'';
+ let when=mins<60?mins+'m':mins<1440?Math.floor(mins/60)+'h '+(mins%60)+'m':Math.round(mins/1440)+'d';
+ return' · next due in '+when;
+}
 async function loadDecks(){
  let decks=await j('/api/decks');
+ let due=decks.reduce((a,d)=>a+(d.due||0),0),fresh=decks.reduce((a,d)=>a+(d.new_count||0),0);
+ let next=Math.min(...decks.map(d=>d.next_due_at).filter(Boolean));
+ document.getElementById('summary').textContent=
+  `${due} due now · ${fresh} new available`+(due===0&&isFinite(next)?nextDueText(next):'');
  document.getElementById('decks').innerHTML=decks.map(d=>
   `<button class="deck" onclick="startReview('${d.name}')">${d.name}<br>
-   <small>${d.due||0} due · ${d.new_count||0} new · ${d.total} total · ${d.burned_count||0} burned</small></button>
+   <small>${d.due||0} due · ${d.new_count||0} new · ${d.total} total · ${d.burned_count||0} burned${d.due? '':nextDueText(d.next_due_at)}</small></button>
    <button onclick="showList('${d.name}')">Word list: ${d.name}</button>`).join('');
 }
 function show(id){['home','review','list'].forEach(x=>document.getElementById(x).classList.toggle('hidden',x!==id))}
@@ -71,7 +83,7 @@ function next(){
   sentence.textContent='No more cards due in '+currentDeck;answer.classList.add('hidden');
   revealRow.classList.add('hidden');gradeRow.classList.add('hidden');progress.textContent='';return}
  let c=queue[idx];word.textContent=c.word;
- sentence.textContent=c.sentence||'';progress.textContent=`${idx+1} / ${queue.length} · ${currentDeck} · ${c.stage_name}`;
+ sentence.textContent=c.sentence_display||c.sentence||'';progress.textContent=`${idx+1} / ${queue.length} · ${currentDeck} · ${c.stage_name}`;
  answer.innerHTML=(furi.checked&&c.reading?`<ruby>${c.word}<rt>${c.reading}</rt></ruby><br>`:'')+
    (c.reading?c.reading+'<br>':'')+c.meaning+(c.book?`<br><span class="muted">${c.book}</span>`:'');
  answer.classList.add('hidden');revealRow.classList.remove('hidden');gradeRow.classList.add('hidden');
@@ -97,5 +109,13 @@ async function loadList(){
 }
 async function act(a,id){await j('/api/'+a,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});loadList()}
 loadDecks();
+// Installed PWAs resume without reloading; refresh counts so the due
+// counter never shows stale numbers after time away.
+document.addEventListener('visibilitychange',()=>{
+ if(!document.hidden&&!document.getElementById('home').classList.contains('hidden'))loadDecks();
+});
+window.addEventListener('focus',()=>{
+ if(!document.getElementById('home').classList.contains('hidden'))loadDecks();
+});
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>
