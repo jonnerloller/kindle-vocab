@@ -16,6 +16,10 @@ open http://localhost:3110/
 
 That's it: JLPT N5–N1 decks seed on first boot, the "Kindle Reading" deck starts
 empty and fills via the ingest API (see `scraper/` for the Kindle highlights pipeline).
+PWA icons are generated during the docker build (`tools/generate_icons.py`), so
+no binary assets are stored in git; running without docker, generate them once
+with `pip install pillow && python3 tools/generate_icons.py` (needs a CJK font,
+e.g. `fonts-noto-cjk`).
 
 ## Configuration
 

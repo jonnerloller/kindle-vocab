@@ -10,3 +10,6 @@ scraper/*.lock
 scraper/*.png
 backups/
 scraper/.env
+
+# PWA icons are generated at docker build time (tools/generate_icons.py)
+static/*.png
