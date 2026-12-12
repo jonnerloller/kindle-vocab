@@ -1,0 +1,10 @@
+*.db
+*.db.gz
+.env
+__pycache__/
+*.bak*
+scraper/status.json
+scraper/seen.json
+scraper/jisho_cache.json
+scraper/*.lock
+scraper/*.png

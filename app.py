@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+import hashlib, json, os, sqlite3, time, csv, io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+DB = os.environ.get("DB_PATH", "/data/vocab.db")
+PORT = int(os.environ.get("PORT", "3110"))
+DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
+
+# stage -> (name, interval seconds to next review after passing into it)
+STAGES = [
+    ("New", 0), ("Apprentice 1", 4*3600), ("Apprentice 2", 8*3600),
+    ("Apprentice 3", 86400), ("Apprentice 4", 2*86400),
+    ("Guru 1", 7*86400), ("Guru 2", 14*86400),
+    ("Master", 30*86400), ("Enlightened", 120*86400), ("Burned", None),
+]
+BURNED = len(STAGES) - 1
+
+def db():
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    return c
+
+def init():
+    os.makedirs(os.path.dirname(DB), exist_ok=True)
+    c = db()
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS decks(id INTEGER PRIMARY KEY, name TEXT UNIQUE, kind TEXT);
+    CREATE TABLE IF NOT EXISTS cards(
+      id INTEGER PRIMARY KEY, deck_id INTEGER REFERENCES decks(id),
+      word TEXT, reading TEXT DEFAULT '', meaning TEXT DEFAULT '',
+      sentence TEXT DEFAULT '', book TEXT DEFAULT '', location TEXT DEFAULT '',
+      source_id TEXT, needs_enrichment INTEGER DEFAULT 0,
+      stage INTEGER DEFAULT 0, due_at REAL DEFAULT 0,
+      correct INTEGER DEFAULT 0, incorrect INTEGER DEFAULT 0,
+      last_reviewed REAL, burned INTEGER DEFAULT 0,
+      created_at REAL, UNIQUE(deck_id, source_id));
+    CREATE INDEX IF NOT EXISTS idx_cards_deck_due ON cards(deck_id, due_at);
+    """)
+    decks = [("Kindle Reading","kindle")] + [(f"JLPT {l}","jlpt") for l in ["N5","N4","N3","N2","N1"]]
+    for name, kind in decks:
+        c.execute("INSERT OR IGNORE INTO decks(name,kind) VALUES(?,?)", (name, kind))
+    c.commit()
+    # seed JLPT if empty
+    for level in ["N5","N4","N3","N2","N1"]:
+        did = c.execute("SELECT id FROM decks WHERE name=?", (f"JLPT {level}",)).fetchone()[0]
+        n = c.execute("SELECT COUNT(*) FROM cards WHERE deck_id=?", (did,)).fetchone()[0]
+        path = os.path.join(DATA_DIR, level.lower() + ".json")
+        if n == 0 and os.path.exists(path):
+            words = json.load(open(path))
+            now = time.time()
+            c.executemany(
+                "INSERT OR IGNORE INTO cards(deck_id,word,reading,meaning,sentence,source_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                [(did, w["word"], w.get("reading",""), "; ".join(w.get("meanings",[])),
+                  (w.get("examples") or [{}])[0].get("ja",""), "openjlpt:"+w["id"], now) for w in words])
+            c.commit()
+    c.close()
+
+def card_dict(r):
+    d = dict(r); d["stage_name"] = STAGES[d["stage"]][0]; return d
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code); self.send_header("Content-Type","application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def body_json(self):
+        return json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
+
+    def do_GET(self):
+        u = urlparse(self.path); q = parse_qs(u.query); c = db(); now = time.time()
+        try:
+            if u.path == "/health":
+                return self.send_json({"ok": True})
+            STATIC = {
+                "/": ("index.html", "text/html; charset=utf-8"),
+                "/manifest.json": ("static/manifest.json", "application/manifest+json"),
+                "/sw.js": ("static/sw.js", "text/javascript; charset=utf-8"),
+                "/icon-192.png": ("static/icon-192.png", "image/png"),
+                "/icon-512.png": ("static/icon-512.png", "image/png"),
+                "/icon-maskable-512.png": ("static/icon-maskable-512.png", "image/png"),
+                "/apple-touch-icon.png": ("static/apple-touch-icon.png", "image/png"),
+            }
+            if u.path in STATIC:
+                fname, ctype = STATIC[u.path]
+                body = open(os.path.join(os.path.dirname(__file__), fname), "rb").read()
+                self.send_response(200); self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-cache")
+                if u.path == "/sw.js":
+                    self.send_header("Service-Worker-Allowed", "/")
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
+            if u.path == "/api/decks":
+                rows = c.execute("""SELECT d.*, COUNT(cards.id) total,
+                  SUM(CASE WHEN cards.burned=0 AND cards.stage>0 AND cards.due_at<=? THEN 1 ELSE 0 END) due,
+                  SUM(CASE WHEN cards.stage=0 AND cards.burned=0 THEN 1 ELSE 0 END) new_count,
+                  SUM(cards.burned) burned_count
+                  FROM decks d LEFT JOIN cards ON cards.deck_id=d.id GROUP BY d.id ORDER BY d.id""",(now,)).fetchall()
+                return self.send_json([dict(r) for r in rows])
+            if u.path == "/api/stats":
+                rows = c.execute("SELECT stage, COUNT(*) n FROM cards GROUP BY stage").fetchall()
+                return self.send_json({"stages":{STAGES[r[0]][0]:r[1] for r in rows},
+                    "total": c.execute("SELECT COUNT(*) FROM cards").fetchone()[0],
+                    "due": c.execute("SELECT COUNT(*) FROM cards WHERE burned=0 AND stage>0 AND due_at<=?",(now,)).fetchone()[0]})
+            if u.path == "/api/review":
+                deck = q.get("deck",[""])[0]; limit = int(q.get("limit",["50"])[0])
+                new_limit = int(q.get("new",["10"])[0])
+                did = self.deck_id(c, deck)
+                due = c.execute("SELECT * FROM cards WHERE deck_id=? AND burned=0 AND stage>0 AND due_at<=? ORDER BY RANDOM() LIMIT ?",(did,now,limit)).fetchall()
+                new = c.execute("SELECT * FROM cards WHERE deck_id=? AND burned=0 AND stage=0 ORDER BY RANDOM() LIMIT ?",(did,new_limit)).fetchall()
+                return self.send_json({"due":[card_dict(r) for r in due],"new":[card_dict(r) for r in new]})
+            if u.path == "/api/words":
+                deck = q.get("deck",[""])[0]; since = float(q.get("since",["0"])[0])
+                search = q.get("q",[""])[0]; stage = q.get("stage",[""])[0]
+                limit = min(int(q.get("limit",["200"])[0]), 1000); offset = int(q.get("offset",["0"])[0])
+                sql = "SELECT cards.*, decks.name deck FROM cards JOIN decks ON decks.id=cards.deck_id WHERE cards.created_at>=?"
+                args=[since]
+                if deck: sql+=" AND decks.name=?"; args.append(deck)
+                if search: sql+=" AND (word LIKE ? OR reading LIKE ? OR meaning LIKE ?)"; args += [f"%{search}%"]*3
+                if stage!="": sql+=" AND stage=?"; args.append(int(stage))
+                sql += " ORDER BY cards.id LIMIT ? OFFSET ?"; args += [limit, offset]
+                return self.send_json([card_dict(r) for r in c.execute(sql,args).fetchall()])
+            if u.path == "/api/export.csv":
+                deck = q.get("deck",[""])[0]
+                sql="SELECT word,reading,meaning,sentence,book FROM cards JOIN decks ON decks.id=cards.deck_id"
+                args=[]
+                if deck: sql+=" WHERE decks.name=?"; args.append(deck)
+                out=io.StringIO(); w=csv.writer(out, delimiter="\t"); w.writerow(["word","reading","meaning","sentence","book"])
+                for r in c.execute(sql,args): w.writerow(list(r))
+                body=out.getvalue().encode()
+                self.send_response(200); self.send_header("Content-Type","text/tab-separated-values; charset=utf-8")
+                self.send_header("Content-Disposition","attachment; filename=vocab.tsv")
+                self.send_header("Content-Length",str(len(body))); self.end_headers(); self.wfile.write(body); return
+            return self.send_json({"error":"not found"},404)
+        finally: c.close()
+
+    def deck_id(self, c, name):
+        r = c.execute("SELECT id FROM decks WHERE name=?",(name,)).fetchone()
+        if not r:
+            c.execute("INSERT INTO decks(name,kind) VALUES(?,'custom')",(name,)); c.commit()
+            r = c.execute("SELECT id FROM decks WHERE name=?",(name,)).fetchone()
+        return r[0]
+
+    def do_POST(self):
+        u = urlparse(self.path); c = db(); now = time.time()
+        try:
+            data = self.body_json()
+            if u.path == "/api/ingest":
+                did = self.deck_id(c, data.get("deck","Kindle Reading"))
+                added=skipped=0
+                for it in data.get("items",[]):
+                    sid = it.get("source_id") or hashlib.sha256(
+                        f"{did}|{it.get('word','')}|{it.get('sentence','')}".encode()).hexdigest()
+                    cur = c.execute("""INSERT OR IGNORE INTO cards
+                      (deck_id,word,reading,meaning,sentence,book,location,source_id,needs_enrichment,created_at)
+                      VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                      (did,it.get("word",""),it.get("reading",""),it.get("meaning",""),
+                       it.get("sentence",""),it.get("book",""),it.get("location",""),sid,
+                       0 if (it.get("reading") and it.get("meaning")) else 1, now))
+                    added += cur.rowcount; skipped += 1-cur.rowcount
+                c.commit(); return self.send_json({"added":added,"skipped":skipped})
+            if u.path == "/api/review/grade":
+                r = c.execute("SELECT * FROM cards WHERE id=?",(data["id"],)).fetchone()
+                if not r: return self.send_json({"error":"no card"},404)
+                stage = r["stage"]
+                if data.get("correct"):
+                    stage = min(stage+1, BURNED)
+                    c.execute("UPDATE cards SET stage=?,due_at=?,correct=correct+1,last_reviewed=?,burned=? WHERE id=?",
+                        (stage, now+(STAGES[stage][1] or 0), now, 1 if stage==BURNED else 0, data["id"]))
+                else:
+                    # WaniKani-style penalty: drop 1 stage early, 2 stages from Guru+
+                    penalty = 2 if stage>=5 else 1
+                    stage = max(1, stage-penalty) if stage>0 else 1
+                    c.execute("UPDATE cards SET stage=?,due_at=?,incorrect=incorrect+1,last_reviewed=?,burned=0 WHERE id=?",
+                        (stage, now+STAGES[stage][1], now, data["id"]))
+                c.commit()
+                return self.send_json(card_dict(c.execute("SELECT * FROM cards WHERE id=?",(data["id"],)).fetchone()))
+            if u.path in ("/api/burn","/api/unburn","/api/delete"):
+                if u.path=="/api/burn":
+                    c.execute("UPDATE cards SET burned=1,stage=? WHERE id=?",(BURNED,data["id"]))
+                elif u.path=="/api/unburn":
+                    c.execute("UPDATE cards SET burned=0,stage=1,due_at=? WHERE id=?",(now+STAGES[1][1],data["id"]))
+                else:
+                    c.execute("DELETE FROM cards WHERE id=?",(data["id"],))
+                c.commit(); return self.send_json({"ok":True})
+            return self.send_json({"error":"not found"},404)
+        finally: c.close()
+
+if __name__ == "__main__":
+    init()
+    print(f"kindle-vocab on :{PORT}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

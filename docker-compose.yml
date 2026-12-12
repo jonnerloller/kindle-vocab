@@ -1,0 +1,19 @@
+services:
+  kindle-vocab:
+    build: .
+    container_name: kindle-vocab
+    restart: unless-stopped
+    environment:
+      - PORT=3110
+      - DB_PATH=/data/vocab.db
+    volumes:
+      - kindle_vocab_data:/data
+    ports:
+      - "3110:3110"
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:3110/health').status==200 else 1)"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+volumes:
+  kindle_vocab_data:
