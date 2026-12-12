@@ -214,6 +214,33 @@ def scrape(cdp):
     return books, all_ann
 
 
+
+import re as _re
+_JP_RE = _re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
+# Surrounding punctuation stripped from short highlights. Note: ー (long
+# vowel) and ・ inside a word are legitimate and never stripped internally.
+_SURROUND_PUNCT = "。、，,・「」『』（）()【】［］[]〈〉《》!?！？:：;；…‥~〜\"\'“”‘’"
+def normalize_word(text):
+    """Normalize a highlighted word; return None for obvious junk.
+
+    Kindle highlights often drag in trailing punctuation (主義。,
+    当初、), stray spaces inside compounds (狂信 者), or Amazon error
+    strings ("Sorry, we're unable to display this type of content.").
+    Punctuation also broke enrichment: such cards landed with empty
+    reading/meaning. Long highlights (>12 chars) are sentences/phrases
+    and are kept intact.
+    """
+    t = (text or "").strip().strip("\u3000")
+    if not t or not _JP_RE.search(t):
+        return None  # empty, pure punctuation, or non-Japanese junk
+    if len(t) > 12:
+        return t
+    t = _re.sub(r"[\s\u3000]+", "", t)  # spaces inside JP compounds are artifacts
+    t = t.strip(_SURROUND_PUNCT)
+    if not t or not _JP_RE.search(t):
+        return None
+    return t
+
 # ---------- enrichment ----------
 def load_json(path, default):
     try:
@@ -238,6 +265,8 @@ def enrich(word, cache):
     if word in cache:
         return cache[word]
     candidates = [word]
+    if word.endswith("っ") and len(word) > 1:  # truncated highlight, e.g. 競っ -> 競う
+        candidates += [word[:-1] + "う", word[:-1] + "る", word[:-1] + "つ"]
     for e in ENDINGS:
         if word.endswith(e) and len(word) > len(e):
             candidates.append(word[: -len(e)])
@@ -265,6 +294,8 @@ def enrich(word, cache):
             result = {
                 "reading": jp.get("reading", ""),
                 "meaning": "; ".join(senses.get("english_definitions", [])),
+                # Canonical dictionary form when a truncated candidate matched exactly
+                "word": jp.get("word") or cand,
             }
             break
     cache[word] = result
@@ -308,13 +339,21 @@ def main():
         ).hexdigest()[:32]
         if source_id in seen:
             continue
-        is_sentence = len(text) > 12 or any(c in text for c in "。、！？")
-        enr = {"reading": "", "meaning": ""} if is_sentence else enrich(text, cache)
+        word = normalize_word(text)
+        if word is None:  # Amazon error strings, pure punctuation, non-Japanese
+            log(f"skipping junk highlight: {text[:60]!r}")
+            seen[source_id] = {"word": text, "book": a["book"], "skipped": "junk",
+                               "first_seen": datetime.now(timezone.utc).isoformat()}
+            continue
+        is_sentence = len(word) > 12
+        enr = {"reading": "", "meaning": ""} if is_sentence else enrich(word, cache)
+        if enr.get("word"):
+            word = enr["word"]
         item = {
-            "word": text,
+            "word": word,
             "reading": enr["reading"],
             "meaning": enr["meaning"],
-            "sentence": text if is_sentence else "",
+            "sentence": word if is_sentence else "",
             "book": a["book"],
             "location": f"Location {a['location']}" if a["location"] else "",
             "source_id": source_id,

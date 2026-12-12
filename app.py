@@ -62,6 +62,33 @@ def init():
             c.commit()
     c.close()
 
+
+import re as _re
+_JP_RE = _re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]")
+# Surrounding punctuation stripped from short highlights. Note: ー (long
+# vowel) and ・ inside a word are legitimate and never stripped internally.
+_SURROUND_PUNCT = "。、，,・「」『』（）()【】［］[]〈〉《》!?！？:：;；…‥~〜\"\'“”‘’"
+def normalize_word(text):
+    """Normalize a highlighted word; return None for obvious junk.
+
+    Kindle highlights often drag in trailing punctuation (主義。,
+    当初、), stray spaces inside compounds (狂信 者), or Amazon error
+    strings ("Sorry, we're unable to display this type of content.").
+    Punctuation also broke enrichment: such cards landed with empty
+    reading/meaning. Long highlights (>12 chars) are sentences/phrases
+    and are kept intact.
+    """
+    t = (text or "").strip().strip("\u3000")
+    if not t or not _JP_RE.search(t):
+        return None  # empty, pure punctuation, or non-Japanese junk
+    if len(t) > 12:
+        return t
+    t = _re.sub(r"[\s\u3000]+", "", t)  # spaces inside JP compounds are artifacts
+    t = t.strip(_SURROUND_PUNCT)
+    if not t or not _JP_RE.search(t):
+        return None
+    return t
+
 def _kana_variants(s):
     """Hiragana/katakana spellings of the same reading."""
     hira = "".join(chr(ord(ch) - 0x60) if "ァ" <= ch <= "ヶ" else ch for ch in s)
@@ -211,18 +238,28 @@ class H(BaseHTTPRequestHandler):
             data = self.body_json()
             if u.path == "/api/ingest":
                 did = self.deck_id(c, data.get("deck","Kindle Reading"))
-                added=skipped=0
+                added=skipped=rejected=0
                 for it in data.get("items",[]):
+                    word = normalize_word(it.get("word",""))
+                    if word is None:
+                        rejected += 1; continue
+                    sentence = it.get("sentence","")
+                    if sentence and normalize_word(sentence) == word and len(sentence.strip()) <= 12:
+                        sentence = ""  # was only flagged a sentence due to punctuation
+                    # One card per word per deck: re-highlights / punctuation
+                    # variants of an existing word are duplicates.
+                    if c.execute("SELECT 1 FROM cards WHERE deck_id=? AND word=?", (did, word)).fetchone():
+                        skipped += 1; continue
                     sid = it.get("source_id") or hashlib.sha256(
-                        f"{did}|{it.get('word','')}|{it.get('sentence','')}".encode()).hexdigest()
+                        f"{did}|{word}|{sentence}".encode()).hexdigest()
                     cur = c.execute("""INSERT OR IGNORE INTO cards
                       (deck_id,word,reading,meaning,sentence,book,location,source_id,needs_enrichment,created_at)
                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                      (did,it.get("word",""),it.get("reading",""),it.get("meaning",""),
-                       it.get("sentence",""),it.get("book",""),it.get("location",""),sid,
+                      (did,word,it.get("reading",""),it.get("meaning",""),
+                       sentence,it.get("book",""),it.get("location",""),sid,
                        0 if (it.get("reading") and it.get("meaning")) else 1, now))
                     added += cur.rowcount; skipped += 1-cur.rowcount
-                c.commit(); return self.send_json({"added":added,"skipped":skipped})
+                c.commit(); return self.send_json({"added":added,"skipped":skipped,"rejected":rejected})
             if u.path == "/api/review/grade":
                 r = c.execute("SELECT * FROM cards WHERE id=?",(data["id"],)).fetchone()
                 if not r: return self.send_json({"error":"no card"},404)
