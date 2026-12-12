@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-import hashlib, json, os, sqlite3, time, csv, io
+import hashlib, hmac, json, os, sqlite3, time, csv, io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-DB = os.environ.get("DB_PATH", "/data/vocab.db")
-PORT = int(os.environ.get("PORT", "3110"))
+# 12-factor config: everything deployment-specific comes from the
+# environment (see .env.example). Defaults make a fresh clone just work.
+DB = os.environ.get("VOCAB_DB_PATH") or os.environ.get("DB_PATH", "./data/vocab.db")
+HOST = os.environ.get("VOCAB_HOST", "0.0.0.0")
+PORT = int(os.environ.get("VOCAB_PORT") or os.environ.get("PORT", "3110"))
+# Optional: when set, POST /api/ingest requires "Authorization: Bearer <token>".
+# Unset = open (fine for localhost-only deployments).
+INGEST_TOKEN = os.environ.get("VOCAB_INGEST_TOKEN", "")
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 
 # stage -> (name, interval seconds to next review after passing into it)
@@ -22,7 +28,7 @@ def db():
     return c
 
 def init():
-    os.makedirs(os.path.dirname(DB), exist_ok=True)
+    d = os.path.dirname(os.path.abspath(DB)); os.makedirs(d, exist_ok=True)
     c = db()
     c.executescript("""
     CREATE TABLE IF NOT EXISTS decks(id INTEGER PRIMARY KEY, name TEXT UNIQUE, kind TEXT);
@@ -144,6 +150,10 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path); c = db(); now = time.time()
         try:
+            if u.path == "/api/ingest" and INGEST_TOKEN:
+                auth = self.headers.get("Authorization", "")
+                if not hmac.compare_digest(auth, f"Bearer {INGEST_TOKEN}"):
+                    return self.send_json({"error": "unauthorized"}, 401)
             data = self.body_json()
             if u.path == "/api/ingest":
                 did = self.deck_id(c, data.get("deck","Kindle Reading"))
@@ -188,5 +198,5 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init()
-    print(f"kindle-vocab on :{PORT}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+    print(f"kindle-vocab on {HOST}:{PORT} db={DB} ingest_auth={bool(INGEST_TOKEN)}", flush=True)
+    ThreadingHTTPServer((HOST, PORT), H).serve_forever()

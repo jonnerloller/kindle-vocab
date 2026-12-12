@@ -1,50 +1,113 @@
 # kindle-vocab
 
 Japanese vocabulary SRS (WaniKani-style stage ladder) fed by Kindle highlights + JLPT decks.
-Single Python-stdlib container, SQLite in docker volume `kindle_vocab_data` (/data/vocab.db).
+Single Python-stdlib container, SQLite database in a docker volume. Installable PWA.
+All deployment-specific values come from environment variables — the code in this
+repo runs as-is anywhere; you inject your own config via `.env`.
 
-## Run
-`docker compose up -d --build` — web UI + API on host port 3110 (http://localhost:3110/).
-LAN only until Cloudflare Tunnel route added: suggested `vocab.example.com -> http://localhost:3110/`,
-behind your access control of choice.
+## Quickstart
+
+```sh
+git clone https://github.com/jonnerloller/kindle-vocab.git
+cd kindle-vocab
+docker compose up -d --build
+open http://localhost:3110/
+```
+
+That's it: JLPT N5–N1 decks seed on first boot, the "Kindle Reading" deck starts
+empty and fills via the ingest API (see `scraper/` for the Kindle highlights pipeline).
+
+## Configuration
+
+Copy `.env.example` to `.env` and adjust; every value has a working default.
+`.env` is gitignored — never commit real values.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VOCAB_HOST` | `0.0.0.0` | bind address inside the container |
+| `VOCAB_PORT` | `3110` | host + container port |
+| `VOCAB_DB_PATH` | `/data/vocab.db` | DB path inside the container (`/data` is the `kindle_vocab_data` volume) |
+| `VOCAB_INGEST_TOKEN` | *(unset)* | if set, `POST /api/ingest` requires `Authorization: Bearer <token>` |
+| `VOCAB_CONTAINER` | `kindle-vocab` | container name (used by `backup.sh`) |
+| `VOCAB_BACKUP_DIR` | `./backups` | local backup directory |
+| `VOCAB_BACKUP_REMOTE_DIR` | *(unset)* | optional second backup destination (NAS, synced folder) |
+| `VOCAB_BACKUP_RETENTION` | `14` | backups kept per location |
+
+Running without docker also works: `VOCAB_DB_PATH=./data/vocab.db python3 app.py`
+(stdlib only, Python 3.10+).
+
+## Deploying publicly
+
+The app itself has no login — put it behind something that does. Typical setup:
+a reverse proxy terminating TLS + an auth layer (Cloudflare Access, Authelia,
+oauth2-proxy, Tailscale, basic auth, ...), with the container bound to localhost/LAN only.
+
+Example Caddyfile (swap in your own hostname):
+
+```
+vocab.example.com {
+    reverse_proxy localhost:3110
+}
+```
+
+And set `VOCAB_INGEST_TOKEN` (e.g. `openssl rand -hex 32`) so the ingest endpoint
+isn't open to anyone who can reach the service; give the same value to the scraper.
+Note the review/grade endpoints are unauthenticated by design — the proxy/auth
+layer in front is what protects them.
 
 ## SRS stages
+
 New -> Apprentice 1 (4h) -> Apprentice 2 (8h) -> Apprentice 3 (1d) -> Apprentice 4 (2d)
 -> Guru 1 (1w) -> Guru 2 (2w) -> Master (1mo) -> Enlightened (4mo) -> Burned.
 Wrong answer drops 1 stage (2 from Guru+), min Apprentice 1. Manual burn/unburn in UI and API.
+Review queues are shuffled (due cards first, then new).
 
 ## Decks
+
 "Kindle Reading" (rolling, fed by ingest API), JLPT N5/N4/N3/N2/N1 seeded on first boot.
 JLPT data: OpenJLPT (github.com/evanclan/OpenJLPT), CC BY-SA 4.0, levels follow Jonathan Waller's
 community lists (JLPT has published no official lists since 2010); meanings/examples via JMdict/Tatoeba.
-Bundled in data/n{5..1}.json.
+Bundled in `data/n{5..1}.json`.
 
 ## API
+
 - GET /health
 - GET /api/decks — decks with due/new/total/burned counts
-- GET /api/review?deck=JLPT%20N5&limit=50&new=10 — due + new cards
+- GET /api/review?deck=JLPT%20N5&limit=50&new=10 — due + new cards (random order)
 - POST /api/review/grade {id, correct}
 - POST /api/burn | /api/unburn | /api/delete {id}
 - POST /api/ingest {deck, items:[{word,reading?,meaning?,sentence?,book?,location?,source_id}]}
   Idempotent by (deck, source_id); source_id defaults to hash(deck,word,sentence).
-  Missing reading/meaning -> needs_enrichment=1.
+  Missing reading/meaning -> needs_enrichment=1. Bearer-token auth if
+  `VOCAB_INGEST_TOKEN` is set.
 - GET /api/words?deck=&q=&stage=&since=&limit=&offset=
 - GET /api/stats
 - GET /api/export.csv?deck= — TSV (Anki-importable). No .apkg in v1.
 
-## Backup
-Automated daily 04:10 America/Los_Angeles via systemd timer `kindle-vocab-backup.timer`
-(system unit; service runs `backup.sh` in this repo as root so it can write the NAS CIFS mount).
-`backup.sh` takes a consistent online snapshot via the SQLite backup API inside the container
-(WAL-safe), verifies `integrity_check`, gzips to `~/backups/kindle-vocab/kindle-vocab-YYYYMMDD_HHMMSS.db.gz`
-(keep 14) and copies to NAS `/mnt/nas/backups/kindle-vocab/` (keep 14).
-Manual run: `./backup.sh` (sudo fallback for the NAS copy). Logs: `journalctl -u kindle-vocab-backup.service`.
-Restore: gunzip a backup, stop container, replace /data/vocab.db in volume
-`kindle-vocab_kindle_vocab_data`, start container.
+## Scraper
 
-## Deployment
-Live on app-host (`~/repo/kindle-vocab/`, docker compose, port 3110), exposed at
-https://vocab.example.com via Cloudflare Tunnel + Access. Installable PWA.
-Scraper (`scraper/`) runs on scraper-host against the signed-in Amazon.co.jp notebook session,
-ingesting highlights via the API; `scraper/relogin.py` is approval-gated (1Password
-service account, token root-only on scraper-host, never in this repo).
+`scraper/` contains the Kindle highlights pipeline: it drives a Chrome signed in
+to your Amazon account (via DevTools protocol), extracts notebook highlights,
+enriches them via Jisho, and POSTs to `/api/ingest`. Configure via `scraper/.env`
+(see `scraper/.env.example` and `scraper/README.md`). It can run on a different
+machine than the service — point `VOCAB_API_URL` at wherever the service lives.
+
+## Backup
+
+`./backup.sh` takes a consistent online snapshot via the SQLite backup API inside
+the container (WAL-safe), verifies `integrity_check`, gzips it to
+`$VOCAB_BACKUP_DIR/kindle-vocab-YYYYMMDD_HHMMSS.db.gz`, optionally copies to
+`$VOCAB_BACKUP_REMOTE_DIR`, and rotates to `$VOCAB_BACKUP_RETENTION` per location.
+Schedule it with cron or a systemd timer, e.g. daily:
+
+```ini
+# ~/.config/systemd/user/kindle-vocab-backup.timer
+[Timer]
+OnCalendar=*-*-* 04:10:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+Restore: gunzip a backup, stop the container, replace the DB file in the
+`kindle_vocab_data` volume (default `/data/vocab.db`), start the container.

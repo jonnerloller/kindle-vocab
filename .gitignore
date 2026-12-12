@@ -8,3 +8,5 @@ scraper/seen.json
 scraper/jisho_cache.json
 scraper/*.lock
 scraper/*.png
+backups/
+scraper/.env

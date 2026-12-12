@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Kindle highlights -> app-host vocab SRS pipeline.
+"""Kindle highlights -> vocab SRS pipeline.
 
-Drives scraper-host's persistent Chrome (CDP 127.0.0.1:9222, profile
-~/.chrome-profile, signed in to Amazon.co.jp) to
-read.amazon.co.jp/notebook, extracts highlights per annotated book,
-enriches new words via Jisho, and POSTs them to the app-host vocab ingest API.
+Drives a persistent Chrome (DevTools protocol, signed in to your Amazon
+account) to the Kindle notebook page, extracts highlights per annotated
+book, enriches new words via Jisho, and POSTs them to the vocab ingest API.
+
+Configuration is via environment / a .env file next to this script
+(see .env.example): VOCAB_API_URL, VOCAB_INGEST_TOKEN, AMAZON_DOMAIN,
+CHROME_CDP_URL, VOCAB_DECK.
 
 Exit codes: 0 ok, 2 session expired (relogin needed), 1 other error.
-Status JSON written to ~/kindle-vocab-scraper/status.json every run:
+Status JSON written next to this script every run:
 {last_run, result: ok|expired|error, new_words, total_highlights, books, detail}
-A cron check polls that file and pings the owner on expired.
 """
 import fcntl
 import hashlib
@@ -23,16 +25,33 @@ import urllib.request
 from datetime import datetime, timezone
 
 HOME = os.path.dirname(os.path.abspath(__file__))
-CDP_URL = os.environ.get("CDP_URL", "http://127.0.0.1:9222")
-NOTEBOOK = "https://read.amazon.co.jp/notebook"
-INGEST = os.environ.get("VOCAB_INGEST", "http://localhost:3110/api/ingest")
+
+def load_dotenv(path):
+    """Minimal .env loader (KEY=value lines); real env vars win."""
+    try:
+        for line in open(path):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    except FileNotFoundError:
+        pass
+
+load_dotenv(os.path.join(HOME, ".env"))
+CDP_URL = os.environ.get("CHROME_CDP_URL") or os.environ.get("CDP_URL", "http://127.0.0.1:9222")
+AMAZON_DOMAIN = os.environ.get("AMAZON_DOMAIN", "amazon.co.jp")
+NOTEBOOK = f"https://read.{AMAZON_DOMAIN}/notebook"
+API_URL = os.environ.get("VOCAB_API_URL", "http://localhost:3110").rstrip("/")
+INGEST = os.environ.get("VOCAB_INGEST") or f"{API_URL}/api/ingest"
+INGEST_TOKEN = os.environ.get("VOCAB_INGEST_TOKEN", "")
 DECK = os.environ.get("VOCAB_DECK", "Kindle Reading")
 STATUS = os.path.join(HOME, "status.json")
 CACHE = os.path.join(HOME, "jisho_cache.json")
 SEEN = os.path.join(HOME, "seen.json")
-LYRICS_LOCK = os.path.expanduser("~/lyrics-crawler/crawler.lock")
+SHARED_LOCK = os.environ.get("SCRAPER_SHARED_LOCK", "")
 
-sys.path.insert(0, os.path.expanduser("~/lyrics-crawler/vendor"))
+if os.environ.get("SCRAPER_VENDOR_DIR"):
+    sys.path.insert(0, os.environ["SCRAPER_VENDOR_DIR"])
 sys.path.insert(0, os.path.join(HOME, "vendor"))
 
 
@@ -260,9 +279,9 @@ def main():
     except BlockingIOError:
         log("another scraper run in progress, exiting")
         return 0
-    if os.path.exists(LYRICS_LOCK):
+    if SHARED_LOCK and os.path.exists(SHARED_LOCK):
         for _ in range(12):
-            lf = open(LYRICS_LOCK, "w")
+            lf = open(SHARED_LOCK, "w")
             try:
                 fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(lf, fcntl.LOCK_UN)
@@ -270,7 +289,7 @@ def main():
                 break
             except BlockingIOError:
                 lf.close()
-                log("lyrics crawler mid-run, waiting 30s")
+                log("shared Chrome busy (lock held), waiting 30s")
                 time.sleep(30)
 
     cdp = CDP()
@@ -308,7 +327,10 @@ def main():
     new_words = 0
     if items:
         body = json.dumps({"deck": DECK, "items": items}).encode()
-        req = urllib.request.Request(INGEST, data=body, headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if INGEST_TOKEN:
+            headers["Authorization"] = f"Bearer {INGEST_TOKEN}"
+        req = urllib.request.Request(INGEST, data=body, headers=headers)
         with urllib.request.urlopen(req, timeout=30) as r:
             resp = json.load(r)
         log(f"ingest response: {resp}")

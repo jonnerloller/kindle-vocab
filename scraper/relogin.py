@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Amazon.co.jp re-login via 1Password service account — APPROVAL-GATED.
+"""Amazon re-login via 1Password service account — APPROVAL-GATED.
 
-ONLY run this after the owner explicitly approves in Muse chat. It is
-deliberately NOT wired into the 4-hour scraper timer. Flow on expiry:
-scraper status.json result=expired -> Muse pings the owner -> they approve
--> Muse runs this script -> notebook session restored.
+ONLY run this after the owner explicitly approves. It is deliberately
+NOT wired into the scraper timer. Flow on expiry: scraper status.json
+result=expired -> owner is notified -> owner approves -> run this
+script -> notebook session restored.
 
 Credential handling: token read from root-only env file via sudo, passed
 only in the `op` subprocess environment. Username/password/OTP are held
@@ -25,14 +25,30 @@ import urllib.request
 from datetime import datetime, timezone
 
 HOME = os.path.dirname(os.path.abspath(__file__))
-CDP_URL = os.environ.get("CDP_URL", "http://127.0.0.1:9222")
-NOTEBOOK = "https://read.amazon.co.jp/notebook"
+
+def load_dotenv(path):
+    """Minimal .env loader (KEY=value lines); real env vars win."""
+    try:
+        for line in open(path):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    except FileNotFoundError:
+        pass
+
+load_dotenv(os.path.join(HOME, ".env"))
+CDP_URL = os.environ.get("CHROME_CDP_URL") or os.environ.get("CDP_URL", "http://127.0.0.1:9222")
+AMAZON_DOMAIN = os.environ.get("AMAZON_DOMAIN", "amazon.co.jp")
+NOTEBOOK = f"https://read.{AMAZON_DOMAIN}/notebook"
 ENV_FILE = os.environ.get("OP_ENV_FILE", "/root/.config/onepassword/service-account.env")
-OP_ITEM = os.environ.get("OP_ITEM", "https://www.amazon.co.jp")
+OP_ITEM = os.environ.get("OP_ITEM", f"https://www.{AMAZON_DOMAIN}")
 OP_VAULT = os.environ.get("OP_VAULT", "Automation")
 STATUS = os.path.join(HOME, "status.json")
 SHOT = os.path.join(HOME, "relogin-manual.png")
-sys.path.insert(0, os.path.expanduser("~/lyrics-crawler/vendor"))
+if os.environ.get("SCRAPER_VENDOR_DIR"):
+    sys.path.insert(0, os.environ["SCRAPER_VENDOR_DIR"])
+sys.path.insert(0, os.path.join(HOME, "vendor"))
 
 
 def log(msg):
@@ -177,7 +193,7 @@ def main():
     token = read_token()
     if not token:
         log(f"not configured: OP_SERVICE_ACCOUNT_TOKEN blank/missing in {ENV_FILE}")
-        log("Owner: create the service account, put token in that file "
+        log("create the service account, put token in that file "
             "(root-only), never in chat. See README.")
         return 4
     creds = fetch_credentials(token)
