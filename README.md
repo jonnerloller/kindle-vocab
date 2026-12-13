@@ -68,7 +68,7 @@ Review queues are shuffled (due cards first, then new).
 
 ## Decks
 
-"Kindle Reading" (rolling, fed by ingest API), JLPT N5/N4/N3/N2/N1 seeded on first boot.
+"Kindle Reading" (rolling, fed by ingest API), "LINE Manga" (manual adds via the "+ Add word" form / `POST /api/add`), JLPT N5/N4/N3/N2/N1 seeded on first boot.
 JLPT data: OpenJLPT (github.com/evanclan/OpenJLPT), CC BY-SA 4.0, levels follow Jonathan Waller's
 community lists (JLPT has published no official lists since 2010); meanings/examples via JMdict/Tatoeba.
 Bundled in `data/n{5..1}.json`.
@@ -78,6 +78,7 @@ Bundled in `data/n{5..1}.json`.
 - GET /health
 - GET /api/decks — decks with due/new/total/burned counts
 - GET /api/review?deck=JLPT%20N5&limit=50&new=10 — due + new cards (random order)
+- POST /api/add {word, deck?="LINE Manga", reading?, meaning?, sentence?} — manual add; normalizes the word, dedupes per deck (re-adding returns {status:"duplicate", card} and changes nothing), auto-fills reading/meaning via Jisho when omitted (saved with needs_enrichment=1 if no match), 400 {status:"rejected"} for non-Japanese junk
 - POST /api/review/grade {id, correct}
 - POST /api/burn | /api/unburn | /api/delete {id}
 - POST /api/ingest {deck, items:[{word,reading?,meaning?,sentence?,book?,location?,source_id}]}

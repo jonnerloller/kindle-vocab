@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import hashlib, hmac, json, os, sqlite3, time, csv, io
+import hashlib, hmac, json, os, sqlite3, time, csv, io, urllib.parse, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -43,7 +43,7 @@ def init():
       created_at REAL, UNIQUE(deck_id, source_id));
     CREATE INDEX IF NOT EXISTS idx_cards_deck_due ON cards(deck_id, due_at);
     """)
-    decks = [("Kindle Reading","kindle")] + [(f"JLPT {l}","jlpt") for l in ["N5","N4","N3","N2","N1"]]
+    decks = [("Kindle Reading","kindle"), ("LINE Manga","manual")] + [(f"JLPT {l}","jlpt") for l in ["N5","N4","N3","N2","N1"]]
     for name, kind in decks:
         c.execute("INSERT OR IGNORE INTO decks(name,kind) VALUES(?,?)", (name, kind))
     c.commit()
@@ -128,6 +128,40 @@ def sentence_display(word, reading, sentence):
                 if form in s:
                     return s.replace(form, stem_word)
     return s
+
+
+# ---------- manual-add enrichment (Jisho, same approach as scraper) ----------
+_ENDINGS = ["ました","ません","ます","ている","ていた","て","た","ない","なかった",
+            "れる","られる","せる","させる","たい","そう","です","だ","する","した","して"]
+def enrich(word):
+    """Best-effort reading/meaning from Jisho; empty strings on any failure."""
+    candidates = [word]
+    if word.endswith("っ") and len(word) > 1:
+        candidates += [word[:-1] + "う", word[:-1] + "る", word[:-1] + "つ"]
+    for e in _ENDINGS:
+        if word.endswith(e) and len(word) > len(e):
+            candidates += [word[:-len(e)], word[:-len(e)] + "る"]
+    for cand in candidates:
+        try:
+            url = "https://jisho.org/api/v1/search/words?keyword=" + urllib.parse.quote(cand)
+            req = urllib.request.Request(url, headers={"User-Agent": "kindle-vocab/1.0 (personal)"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                data = json.load(r).get("data", [])
+        except Exception:
+            return {"reading": "", "meaning": ""}
+        pick = None
+        for d in data:
+            jp = d.get("japanese", [{}])[0]
+            if jp.get("word") == cand or d.get("slug") == cand:
+                pick = d; break
+        if pick is None and data and cand == word:
+            pick = next((d for d in data if d.get("is_common")), data[0])
+        if pick:
+            jp = pick.get("japanese", [{}])[0]
+            senses = pick.get("senses", [{}])[0]
+            return {"reading": jp.get("reading", ""),
+                    "meaning": "; ".join(senses.get("english_definitions", []))}
+    return {"reading": "", "meaning": ""}
 
 def card_dict(r):
     d = dict(r); d["stage_name"] = STAGES[d["stage"]][0]
@@ -260,6 +294,38 @@ class H(BaseHTTPRequestHandler):
                        0 if (it.get("reading") and it.get("meaning")) else 1, now))
                     added += cur.rowcount; skipped += 1-cur.rowcount
                 c.commit(); return self.send_json({"added":added,"skipped":skipped,"rejected":rejected})
+            if u.path == "/api/add":
+                # Manual add (e.g. words met while reading manga). Dedupes
+                # per deck on the normalized word: re-adding returns the
+                # existing card untouched, never a second card.
+                deck_name = (data.get("deck") or "LINE Manga").strip() or "LINE Manga"
+                word = normalize_word(data.get("word", ""))
+                if word is None:
+                    return self.send_json({"status": "rejected",
+                        "error": "Not a Japanese word (empty, punctuation, or no Japanese characters)."}, 400)
+                did = self.deck_id(c, deck_name)
+                existing = c.execute("SELECT * FROM cards WHERE deck_id=? AND word=?", (did, word)).fetchone()
+                if existing:
+                    return self.send_json({"status": "duplicate", "deck": deck_name,
+                                           "card": card_dict(existing)})
+                reading = (data.get("reading") or "").strip()
+                meaning = (data.get("meaning") or "").strip()
+                if not (reading and meaning):
+                    enr = enrich(word)
+                    reading = reading or enr["reading"]
+                    meaning = meaning or enr["meaning"]
+                sid = "manual:" + hashlib.sha256(f"{did}|{word}".encode()).hexdigest()
+                cur = c.execute("""INSERT OR IGNORE INTO cards
+                  (deck_id,word,reading,meaning,sentence,book,source_id,needs_enrichment,created_at)
+                  VALUES(?,?,?,?,?,?,?,?,?)""",
+                  (did, word, reading, meaning, (data.get("sentence") or "").strip(),
+                   deck_name if deck_name == "LINE Manga" else "", sid,
+                   0 if (reading and meaning) else 1, now))
+                c.commit()
+                card = c.execute("SELECT * FROM cards WHERE deck_id=? AND word=?", (did, word)).fetchone()
+                if cur.rowcount == 0:
+                    return self.send_json({"status": "duplicate", "deck": deck_name, "card": card_dict(card)})
+                return self.send_json({"status": "added", "deck": deck_name, "card": card_dict(card)}, 201)
             if u.path == "/api/review/grade":
                 r = c.execute("SELECT * FROM cards WHERE id=?",(data["id"],)).fetchone()
                 if not r: return self.send_json({"error":"no card"},404)

@@ -24,11 +24,28 @@ button:active{background:#3a3a3a}.deck{display:block;width:100%;text-align:left;
 input,select{background:#222;color:#eee;border:1px solid #444;border-radius:8px;padding:10px;font-size:16px}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #333;text-align:left}
 .muted{color:#999}.hidden{display:none}
+#addBox{background:#1a1a1a;border:1px solid #444;border-radius:12px;padding:14px;margin:14px 0}
+#addBox input,#addBox select{width:100%;margin:6px 0;min-height:52px;font-size:18px}
+#addBtn{width:100%;background:#14532d;font-size:20px;min-height:60px}
+#addToggle{width:100%;font-size:20px;min-height:60px;margin:10px 0}
+#addMsg{font-size:18px;line-height:1.5;margin:10px 0;min-height:1.5em}
 </style></head><body>
 <h1>📚 Vocab SRS</h1>
 <div id="home">
  <label><input type="checkbox" id="furi" checked> Furigana on reveal</label>
  <p id="summary" class="muted"></p>
+ <button id="addToggle" onclick="toggleAdd()">＋ Add word</button>
+ <div id="addBox" class="hidden">
+  <input id="addWord" placeholder="Word (e.g. 漫画)" autocomplete="off" enterkeyhint="done"
+         onkeydown="if(event.key==='Enter')addWord()">
+  <select id="addDeck"></select>
+  <details><summary class="muted">Reading / meaning (optional — auto-filled)</summary>
+   <input id="addReading" placeholder="Reading (optional)" autocomplete="off">
+   <input id="addMeaning" placeholder="Meaning (optional)" autocomplete="off">
+  </details>
+  <button id="addBtn" onclick="addWord()">Add to deck</button>
+  <div id="addMsg"></div>
+ </div>
  <div id="decks"></div>
 </div>
 <div id="review" class="hidden">
@@ -67,6 +84,8 @@ async function loadDecks(){
  let next=Math.min(...decks.map(d=>d.next_due_at).filter(Boolean));
  document.getElementById('summary').textContent=
   `${due} due now · ${fresh} new available`+(due===0&&isFinite(next)?nextDueText(next):'');
+ let sel=document.getElementById('addDeck'),prev=sel.value;
+ sel.innerHTML=decks.map(d=>`<option${d.name===(prev||'LINE Manga')?' selected':''}>${d.name}</option>`).join('');
  document.getElementById('decks').innerHTML=decks.map(d=>
   `<button class="deck" onclick="startReview('${d.name}')">${d.name}<br>
    <small>${d.due||0} due · ${d.new_count||0} new · ${d.total} total · ${d.burned_count||0} burned${d.due? '':nextDueText(d.next_due_at)}</small></button>
@@ -108,6 +127,35 @@ async function loadList(){
    <button onclick="act('delete',${c.id})">🗑</button></td></tr>`).join('')+'</table>';
 }
 async function act(a,id){await j('/api/'+a,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});loadList()}
+function toggleAdd(){
+ let b=document.getElementById('addBox');b.classList.toggle('hidden');
+ if(!b.classList.contains('hidden'))document.getElementById('addWord').focus();
+}
+async function addWord(){
+ let w=document.getElementById('addWord'),msg=document.getElementById('addMsg'),
+     btn=document.getElementById('addBtn');
+ if(!w.value.trim()){msg.textContent='Type or paste a word first.';return}
+ btn.disabled=true;msg.textContent='Adding…';
+ try{
+  let r=await fetch('/api/add',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({word:w.value,deck:document.getElementById('addDeck').value,
+    reading:document.getElementById('addReading').value,
+    meaning:document.getElementById('addMeaning').value})});
+  let d=await r.json(),c=d.card||{};
+  if(d.status==='added'){
+   msg.textContent=`✓ Added ${c.word}${c.reading?' ('+c.reading+')':''}${c.meaning?' — '+c.meaning:''} to ${d.deck}.`+
+    (c.needs_enrichment?' (No dictionary match yet — saved anyway.)':'');
+   w.value='';document.getElementById('addReading').value='';document.getElementById('addMeaning').value='';
+   w.focus();loadDecks();
+  }else if(d.status==='duplicate'){
+   msg.textContent=`Already in ${d.deck}: ${c.word}${c.reading?' ('+c.reading+')':''}${c.meaning?' — '+c.meaning:''}. No duplicate created.`;
+   w.select();
+  }else{
+   msg.textContent='✗ '+(d.error||'Could not add that.');
+  }
+ }catch(e){msg.textContent='✗ Network error — word not added. Try again.'}
+ btn.disabled=false;
+}
 loadDecks();
 // Installed PWAs resume without reloading; refresh counts so the due
 // counter never shows stale numbers after time away.
