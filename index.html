@@ -16,7 +16,7 @@ button{background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:10px;pa
 #gradeRow button,#revealRow button{flex:1;font-size:18px;padding:16px 8px}
 #q{width:100%;margin:8px 0;min-height:52px}select{min-height:52px}
 button:active{background:#3a3a3a}.deck{display:block;width:100%;text-align:left;margin:8px 0;font-size:18px}
-.deck small{color:#aaa}.word{font-size:clamp(40px,14vw,56px);text-align:center;margin:48px 0 8px;overflow-wrap:anywhere}
+.deck small{color:#aaa}.deckBtns{display:flex;gap:8px;margin:8px 0 16px}.deckBtns button{flex:1;font-size:18px}.deckBtns .revBtn{background:#1e3a5f}.deckBtns .newBtn{background:#14532d}.deckBtns button:disabled{opacity:.4}.word{font-size:clamp(40px,14vw,56px);text-align:center;margin:48px 0 8px;overflow-wrap:anywhere}
 .sentence{text-align:center;color:#bbb;font-size:20px;margin:12px}
 .answer{text-align:center;font-size:24px;margin:20px;line-height:1.6}
 .row{display:flex;gap:12px;justify-content:center;margin:20px 0;flex-wrap:wrap}
@@ -67,7 +67,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
  <div id="words"></div>
 </div>
 <script>
-let queue=[],idx=0,currentDeck='',listDeck='';
+let queue=[],idx=0,currentDeck='',listDeck='',mode='review';
 const stages=['New','Apprentice 1','Apprentice 2','Apprentice 3','Apprentice 4','Guru 1','Guru 2','Master','Enlightened','Burned'];
 stages.forEach((s,i)=>{let o=document.createElement('option');o.value=i;o.textContent=s;stageFilter.appendChild(o)});
 async function j(u,o){let r=await fetch(u,o);return r.json()}
@@ -87,22 +87,31 @@ async function loadDecks(){
  let sel=document.getElementById('addDeck'),prev=sel.value;
  sel.innerHTML=decks.map(d=>`<option${d.name===(prev||'LINE Manga')?' selected':''}>${d.name}</option>`).join('');
  document.getElementById('decks').innerHTML=decks.map(d=>
-  `<button class="deck" onclick="startReview('${d.name}')">${d.name}<br>
-   <small>${d.due||0} due · ${d.new_count||0} new · ${d.total} total · ${d.burned_count||0} burned${d.due? '':nextDueText(d.next_due_at)}</small></button>
-   <button onclick="showList('${d.name}')">Word list: ${d.name}</button>`).join('');
+  `<div class="deck">${d.name}<br>
+   <small>${d.due||0} due · ${d.new_count||0} new · ${d.total} total · ${d.burned_count||0} burned${d.due? '':nextDueText(d.next_due_at)}</small></div>
+   <div class="deckBtns">
+    <button class="revBtn" ${d.due?'':'disabled'} onclick="startReview('${d.name}','review')">Review (${d.due||0} due)</button>
+    <button class="newBtn" ${d.new_count?'':'disabled'} onclick="startReview('${d.name}','new')">New (${d.new_count||0})</button>
+    <button onclick="showList('${d.name}')">Words</button>
+   </div>`).join('');
 }
 function show(id){['home','review','list'].forEach(x=>document.getElementById(x).classList.toggle('hidden',x!==id))}
 function goHome(){show('home');loadDecks()}
-async function startReview(deck){
- currentDeck=deck;let d=await j('/api/review?deck='+encodeURIComponent(deck));
- queue=[...d.due,...d.new];idx=0;show('review');next();
+async function startReview(deck,m){
+ // Review and New are separate sessions, never mixed: Review serves due
+ // cards only, New serves unseen cards only (10 at a time).
+ currentDeck=deck;mode=m;
+ let d=await j('/api/review?deck='+encodeURIComponent(deck)+'&mode='+m+'&limit=1000&new=10');
+ queue=(m==='review'?d.due:d.new);idx=0;show('review');next();
 }
 function next(){
  if(idx>=queue.length){document.getElementById('word').textContent='🎉 Done';
-  sentence.textContent='No more cards due in '+currentDeck;answer.classList.add('hidden');
+  sentence.textContent=(mode==='review'?'Reviews cleared in ':'New cards done in ')+currentDeck;
+  answer.classList.add('hidden');
   revealRow.classList.add('hidden');gradeRow.classList.add('hidden');progress.textContent='';return}
  let c=queue[idx];word.textContent=c.word;
- sentence.textContent=c.sentence_display||c.sentence||'';progress.textContent=`${idx+1} / ${queue.length} · ${currentDeck} · ${c.stage_name}`;
+ sentence.textContent=c.sentence_display||c.sentence||'';
+ progress.textContent=`${mode==='review'?'Reviews':'New'}: ${queue.length-idx} left · ${currentDeck} · ${c.stage_name}`;
  answer.innerHTML=(furi.checked&&c.reading?`<ruby>${c.word}<rt>${c.reading}</rt></ruby><br>`:'')+
    (c.reading?c.reading+'<br>':'')+c.meaning+(c.book?`<br><span class="muted">${c.book}</span>`:'');
  answer.classList.add('hidden');revealRow.classList.remove('hidden');gradeRow.classList.add('hidden');
@@ -111,10 +120,15 @@ function reveal(){answer.classList.remove('hidden');revealRow.classList.add('hid
 async function grade(ok){
  await j('/api/review/grade',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({id:queue[idx].id,correct:ok})});
- if(!ok)queue.push(queue[idx]); idx++;next();
+ // Wrong answers come back a few cards later within this same session
+ // (review or new) — never behind the other queue.
+ if(!ok)queue.splice(Math.min(queue.length,idx+4),0,queue[idx]);
+ idx++;next();
 }
 async function burnCurrent(){
- await j('/api/burn',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:queue[idx].id})});
+ let id=queue[idx].id;
+ await j('/api/burn',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});
+ queue=queue.filter((c,i)=>i<=idx||c.id!==id); // drop any re-queued copy
  idx++;next();
 }
 async function showList(deck){listDeck=deck;listTitle.textContent=deck;show('list');loadList()}
