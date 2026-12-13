@@ -67,7 +67,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
  <div id="words"></div>
 </div>
 <script>
-let queue=[],idx=0,currentDeck='',listDeck='',mode='review';
+let queue=[],idx=0,currentDeck='',listDeck='',mode='review',wrongIds=new Set();
 const stages=['New','Apprentice 1','Apprentice 2','Apprentice 3','Apprentice 4','Guru 1','Guru 2','Master','Enlightened','Burned'];
 stages.forEach((s,i)=>{let o=document.createElement('option');o.value=i;o.textContent=s;stageFilter.appendChild(o)});
 async function j(u,o){let r=await fetch(u,o);return r.json()}
@@ -102,7 +102,7 @@ async function startReview(deck,m){
  // cards only, New serves unseen cards only (10 at a time).
  currentDeck=deck;mode=m;
  let d=await j('/api/review?deck='+encodeURIComponent(deck)+'&mode='+m+'&limit=1000&new=10');
- queue=(m==='review'?d.due:d.new);idx=0;show('review');next();
+ queue=(m==='review'?d.due:d.new);idx=0;wrongIds=new Set();show('review');next();
 }
 function next(){
  if(idx>=queue.length){document.getElementById('word').textContent='🎉 Done';
@@ -118,11 +118,13 @@ function next(){
 }
 function reveal(){answer.classList.remove('hidden');revealRow.classList.add('hidden');gradeRow.classList.remove('hidden')}
 async function grade(ok){
+ let id=queue[idx].id,wasWrong=wrongIds.has(id);
+ // Wrong: penalize/drop stage only on first wrong this session; card
+ // stays due and re-queues a few cards later in this same session.
+ // Correct after wrong: done for the period at dropped stage, no gain.
  await j('/api/review/grade',{method:'POST',headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({id:queue[idx].id,correct:ok})});
- // Wrong answers come back a few cards later within this same session
- // (review or new) — never behind the other queue.
- if(!ok)queue.splice(Math.min(queue.length,idx+4),0,queue[idx]);
+  body:JSON.stringify({id,correct:ok,penalize:!wasWrong,advance:!wasWrong})});
+ if(!ok){wrongIds.add(id);queue.splice(Math.min(queue.length,idx+4),0,queue[idx])}
  idx++;next();
 }
 async function burnCurrent(){

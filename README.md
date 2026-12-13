@@ -63,8 +63,8 @@ layer in front is what protects them.
 
 New -> Apprentice 1 (4h) -> Apprentice 2 (8h) -> Apprentice 3 (1d) -> Apprentice 4 (2d)
 -> Guru 1 (1w) -> Guru 2 (2w) -> Master (1mo) -> Enlightened (4mo) -> Burned.
-Wrong answer drops 1 stage (2 from Guru+), min Apprentice 1. Manual burn/unburn in UI and API.
-Review queues are shuffled (due cards first, then new).
+Wrong answer drops 1 stage (2 from Guru+), min Apprentice 1, once per session, and the card stays due — it re-queues within the session and is only done for the period once answered correctly (then scheduled at the dropped stage, no gain). Manual burn/unburn in UI and API.
+Each deck has separate Review (due only) and New (unseen only, 10/session) buttons; queues are shuffled and never mixed.
 
 ## Decks
 
@@ -77,9 +77,9 @@ Bundled in `data/n{5..1}.json`.
 
 - GET /health
 - GET /api/decks — decks with due/new/total/burned counts
-- GET /api/review?deck=JLPT%20N5&limit=50&new=10 — due + new cards (random order)
+- GET /api/review?deck=JLPT%20N5&mode=review|new&limit=50&new=10 — due-only or new-only cards (random order; no mode = both)
 - POST /api/add {word, deck?="LINE Manga", reading?, meaning?, sentence?} — manual add; normalizes the word, dedupes per deck (re-adding returns {status:"duplicate", card} and changes nothing), auto-fills reading/meaning via Jisho when omitted (saved with needs_enrichment=1 if no match), 400 {status:"rejected"} for non-Japanese junk
-- POST /api/review/grade {id, correct}
+- POST /api/review/grade {id, correct, penalize?, advance?} — wrong stays due; advance=false schedules at current stage
 - POST /api/burn | /api/unburn | /api/delete {id}
 - POST /api/ingest {deck, items:[{word,reading?,meaning?,sentence?,book?,location?,source_id}]}
   Idempotent by (deck, source_id); source_id defaults to hash(deck,word,sentence).

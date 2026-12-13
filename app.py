@@ -224,11 +224,15 @@ class H(BaseHTTPRequestHandler):
                     "due": due, "new": new, "available": due + new,
                     "next_due_at": c.execute("SELECT MIN(due_at) FROM cards WHERE burned=0 AND stage>0 AND due_at>?",(now,)).fetchone()[0]})
             if u.path == "/api/review":
+                # mode=review -> due cards only; mode=new -> new cards only
+                # (separate Review / New buttons, Dec 13 2026). No mode
+                # returns both for backward compatibility.
                 deck = q.get("deck",[""])[0]; limit = int(q.get("limit",["50"])[0])
                 new_limit = int(q.get("new",["10"])[0])
+                mode = q.get("mode",[""])[0]
                 did = self.deck_id(c, deck)
-                due = c.execute("SELECT * FROM cards WHERE deck_id=? AND burned=0 AND stage>0 AND due_at<=? ORDER BY RANDOM() LIMIT ?",(did,now,limit)).fetchall()
-                new = c.execute("SELECT * FROM cards WHERE deck_id=? AND burned=0 AND stage=0 ORDER BY RANDOM() LIMIT ?",(did,new_limit)).fetchall()
+                due = [] if mode == "new" else c.execute("SELECT * FROM cards WHERE deck_id=? AND burned=0 AND stage>0 AND due_at<=? ORDER BY RANDOM() LIMIT ?",(did,now,limit)).fetchall()
+                new = [] if mode == "review" else c.execute("SELECT * FROM cards WHERE deck_id=? AND burned=0 AND stage=0 ORDER BY RANDOM() LIMIT ?",(did,new_limit)).fetchall()
                 return self.send_json({"due":[card_dict(r) for r in due],"new":[card_dict(r) for r in new]})
             if u.path == "/api/words":
                 deck = q.get("deck",[""])[0]; since = float(q.get("since",["0"])[0])
@@ -331,15 +335,28 @@ class H(BaseHTTPRequestHandler):
                 if not r: return self.send_json({"error":"no card"},404)
                 stage = r["stage"]
                 if data.get("correct"):
-                    stage = min(stage+1, BURNED)
+                    # advance=False: correct after a wrong answer in the same
+                    # session — card is done for the period at its dropped
+                    # stage, scheduled from there, no stage gain.
+                    if data.get("advance") is False:
+                        stage = max(1, stage)
+                    else:
+                        stage = min(stage+1, BURNED)
                     c.execute("UPDATE cards SET stage=?,due_at=?,correct=correct+1,last_reviewed=?,burned=? WHERE id=?",
                         (stage, now+(STAGES[stage][1] or 0), now, 1 if stage==BURNED else 0, data["id"]))
                 else:
-                    # WaniKani-style penalty: drop 1 stage early, 2 stages from Guru+
-                    penalty = 2 if stage>=5 else 1
-                    stage = max(1, stage-penalty) if stage>0 else 1
-                    c.execute("UPDATE cards SET stage=?,due_at=?,incorrect=incorrect+1,last_reviewed=?,burned=0 WHERE id=?",
-                        (stage, now+STAGES[stage][1], now, data["id"]))
+                    # Wrong is NOT done for the period: drop stage once
+                    # (WaniKani-style, 2 from Guru+; penalize=False on
+                    # repeat wrongs in the same session) and stay due
+                    # (due_at=now) until answered correctly.
+                    if data.get("penalize") is not False:
+                        penalty = 2 if stage>=5 else 1
+                        stage = max(1, stage-penalty) if stage>0 else 1
+                        c.execute("UPDATE cards SET stage=?,due_at=?,incorrect=incorrect+1,last_reviewed=?,burned=0 WHERE id=?",
+                            (stage, now, now, data["id"]))
+                    else:
+                        c.execute("UPDATE cards SET due_at=?,last_reviewed=?,burned=0 WHERE id=?",
+                            (now, now, data["id"]))
                 c.commit()
                 return self.send_json(card_dict(c.execute("SELECT * FROM cards WHERE id=?",(data["id"],)).fetchone()))
             if u.path in ("/api/burn","/api/unburn","/api/delete"):
